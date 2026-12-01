@@ -1,0 +1,12 @@
+# 作者的模型设置，仅在使用 --models 时应用。
+modelRoles.default anthropic/claude-fable-5-2:xhigh
+defaultThinkingLevel xhigh
+task.agentModelOverrides.task openai-codex/gpt-6.2-sol
+task.agentModelOverrides.scout openai-codex/gpt-6.2-sol
+task.agentModelOverrides.sonic openai-codex/gpt-6.2-sol
+task.agentModelOverrides.reviewer openai-codex/gpt-6.2-sol
+task.agentModelOverrides.security-reviewer openai-codex/gpt-6.2-sol
+task.enableEffort true
+task.maxEffort xhigh
+task.eager preferred
+magicKeywords.chillax false

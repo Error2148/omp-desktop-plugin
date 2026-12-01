@@ -3,5 +3,5 @@ $ErrorActionPreference = 'Stop'
 if (-not (Get-Command omp -ErrorAction SilentlyContinue)) {
     Write-Error 'omp not found. Install omp first.'
 }
-omp sh "$PSScriptRoot/install.sh"
+omp sh "$PSScriptRoot/install.sh" @args
 exit $LASTEXITCODE
