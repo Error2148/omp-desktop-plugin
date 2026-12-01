@@ -14,6 +14,5 @@
       "canvas.copy",
       "sqlite.structure.copy_create"
     ]
-  },
-  "new_tabs": "Focused"
+  }
 }
