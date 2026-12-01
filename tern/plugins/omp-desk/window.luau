@@ -13,6 +13,10 @@
 local ui = tern.ui
 local ID = tern.plugin.id
 local IS_WIN = tern.runtime.os == "windows"
+local IS_MAC = tern.runtime.os == "macos"
+local SEP = if IS_WIN then "\\" else "/"
+local USER_HOME = tern.getenv(if IS_WIN then "USERPROFILE" else "HOME") or ""
+local FILE_MANAGER = if IS_WIN then "资源管理器" elseif IS_MAC then "访达" else "文件管理器"
 
 local HOME_TITLE = "项目主页"
 local HOME_ABOUT = "omp-desk:home"
@@ -26,16 +30,21 @@ local function trim(s: string): string
 	return string.match(s, "^%s*(.-)%s*$") or s
 end
 
+local function join(dir: string, name: string): string
+	return dir .. (if string.sub(dir, -1) == SEP then "" else SEP) .. name
+end
+
 local function norm(p: string?): string
 	if p == nil or p == "" then
 		return ""
 	end
-	local s = string.gsub(p, "/", "\\")
-	s = string.gsub(s, "\\+$", "")
 	if IS_WIN then
-		s = string.lower(s)
+		local s = string.gsub(p, "/", "\\")
+		s = string.gsub(s, "\\+$", "")
+		return string.lower(s)
 	end
-	return s
+	local s = string.gsub(p, "/+$", "")
+	return if s == "" then "/" else s
 end
 
 local function under(path: string, root: string): boolean
@@ -43,17 +52,23 @@ local function under(path: string, root: string): boolean
 	if r == "" then
 		return false
 	end
-	return p == r or string.sub(p, 1, #r + 1) == r .. "\\"
+	local prefix = if not IS_WIN and r == "/" then r else r .. SEP
+	return p == r or string.sub(p, 1, #prefix) == prefix
 end
 
 local function basename(p: string): string
+	if not IS_WIN then
+		local s = norm(p)
+		return string.match(s, "([^/]+)$") or s
+	end
 	local s = string.gsub(p, "[/\\]+$", "")
 	return string.match(s, "([^/\\]+)$") or s
 end
 
--- Single-quoted for the login shell (PowerShell, as Tern quotes its own `omp --restore '…'`).
+-- Single-quoted for the pane's login shell: PowerShell on Windows (as Tern quotes its own
+-- `omp --restore '…'`), a POSIX shell elsewhere.
 local function shellQuote(s: string): string
-	return "'" .. string.gsub(s, "'", "''") .. "'"
+	return "'" .. string.gsub(s, "'", if IS_WIN then "''" else "'\\''") .. "'"
 end
 
 local function exists(path: string): boolean
@@ -135,6 +150,17 @@ local function runQuiet(argv: { string })
 	local ok, err = pcall(tern.process.run, argv, { timeout_ms = 15000 }, function(_res, _cx) end)
 	if not ok then
 		tern.log.warn("omp-desk: cannot run", argv[1], err)
+	end
+end
+
+local function reveal(path: string, file: boolean)
+	if IS_WIN then
+		runQuiet({ "explorer.exe", if file then "/select," .. path else path })
+	elseif IS_MAC then
+		runQuiet(if file then { "open", "-R", path } else { "open", path })
+	else
+		local dir = if file then string.match(path, "^(.*)/[^/]+$") or "." else path
+		runQuiet({ "xdg-open", if dir == "" then "/" else dir })
 	end
 end
 
@@ -229,15 +255,23 @@ end
 -- ---------------------------------------------------------------------------
 -- Project roots
 
+-- Sessions with no recorded project folder (the built-in default session) are scratch sessions:
+-- rooted here, and every new thread gets its own empty subfolder (see scratchDir).
+local DEFAULT_ROOT = if USER_HOME ~= "" then join(USER_HOME, "omp-default") else nil
+
 local function setRoot(sid: number, dir: string)
 	local roots = kvMap("roots")
 	roots[tostring(sid)] = dir
 	kvPut("roots", roots)
 end
 
--- The session's project folder: the recorded one, else its first thread's folder (recorded then).
+-- The session's project folder. No record: a scratch session, rooted at DEFAULT_ROOT (not recorded).
+-- A recorded folder that is gone: its first thread's folder (recorded then).
 local function rootOf(m: Model, sid: number): string?
 	local r = kvMap("roots")[tostring(sid)]
+	if r == nil and DEFAULT_ROOT then
+		return DEFAULT_ROOT
+	end
 	if type(r) == "string" and r ~= "" and exists(r) then
 		return r
 	end
@@ -250,8 +284,42 @@ local function rootOf(m: Model, sid: number): string?
 	return nil
 end
 
+local function tempPath(dir: string): string
+	-- macOS temp paths may appear with or without the /private prefix.
+	return if IS_MAC and string.sub(dir, 1, 9) == "/private/" then string.sub(dir, 9) else dir
+end
+
+-- First run on a machine (no `roots` record at all): a session whose first thread already sits in a
+-- project folder becomes that project; without this every existing session would be a scratch session.
+-- The home, temp (an omp started in the home directory moves itself there) and scratch folders are
+-- not projects.
+local function adoptExistingProjects(cx)
+	local ok, roots = pcall(tern.kv.get, "roots")
+	if not ok or roots ~= nil then
+		return
+	end
+
+	local home = norm(USER_HOME)
+	local tmp = tempPath(tern.getenv(if IS_WIN then "TMP" else "TMPDIR") or "")
+	local temp = if IS_WIN then tern.getenv("TEMP") or "" else "/tmp"
+	local adopted = {}
+	local m = model(cx)
+	for _, s in m.sessions do
+		local first = threadTabs(m, s.id)[1]
+		local cwd = if first then first.cwd else nil
+		if type(cwd) ~= "string" or cwd == "" or norm(cwd) == home or (DEFAULT_ROOT and under(cwd, DEFAULT_ROOT)) then
+			continue
+		end
+		local path = tempPath(cwd)
+		if not under(path, tmp) and not under(path, temp) and exists(cwd) then
+			adopted[tostring(s.id)] = cwd
+		end
+	end
+	kvPut("roots", adopted)
+end
+
 -- ---------------------------------------------------------------------------
--- omp history (scan.ps1 lists ~/.omp/agent/sessions/*/*.jsonl)
+-- omp history (scan.ps1 on Windows, scan.sh on POSIX)
 
 type Rec = { file: string, cwd: string, title: string, mtime: number, size: number, token: string }
 
@@ -262,12 +330,15 @@ local scanning = false
 local rescan = false
 local renderAll: (cx: any) -> ()
 
-local function sessionsDir(): string
+local function sessionsDir(): string?
 	local base = tern.getenv("PI_CODING_AGENT_DIR")
 	if base == nil or base == "" then
-		base = (tern.getenv("USERPROFILE") or tern.getenv("HOME") or "") .. "\\.omp\\agent"
+		if USER_HOME == "" then
+			return nil
+		end
+		base = join(join(USER_HOME, ".omp"), "agent")
 	end
-	return base .. "\\sessions"
+	return join(base, "sessions")
 end
 
 local function ingest(data: { any })
@@ -301,25 +372,56 @@ local function ingest(data: { any })
 	byToken = tokens
 end
 
+local function decodeScanLines(stdout: string): { any }
+	local records = {}
+	for line in string.gmatch(stdout, "[^\n]+") do
+		local ok, d = pcall(tern.json.decode, line)
+		if ok and type(d) == "table" and type(d.head) == "table" then
+			local title = ""
+			for _, h in d.head do
+				if type(h) == "table" then
+					if h.type == "title" and type(h.title) == "string" and h.title ~= "" then
+						title = h.title
+					elseif h.type == "session" then
+						if type(h.cwd) == "string" and h.cwd ~= "" then
+							table.insert(records, { file = d.file, cwd = h.cwd, title = title, mtime = d.mtime, size = d.size })
+						end
+						break
+					end
+				end
+			end
+		end
+	end
+	return records
+end
+
 local function scan()
 	if scanning then
 		rescan = true
 		return
 	end
+	local dir = sessionsDir()
+	if dir == nil then
+		return
+	end
 	scanning = true
-	local argv = {
+	local argv = if IS_WIN then {
 		"powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-		"-File", tern.plugin.dir .. "\\scan.ps1", "-Root", sessionsDir(),
-	}
+		"-File", join(tern.plugin.dir, "scan.ps1"), "-Root", dir,
+	} else { "/bin/sh", join(tern.plugin.dir, "scan.sh"), dir }
 	local ok, err = pcall(tern.process.run, argv, { timeout_ms = 30000 }, function(res, cx)
 		scanning = false
 		lastScan = tern.now()
 		if res.status == 0 then
-			local okj, data = pcall(tern.json.decode, res.stdout)
-			if okj and type(data) == "table" then
-				ingest(data)
+			if IS_WIN then
+				local okj, data = pcall(tern.json.decode, res.stdout)
+				if okj and type(data) == "table" then
+					ingest(data)
+				else
+					tern.log.warn("omp-desk: history scan output is not JSON", data)
+				end
 			else
-				tern.log.warn("omp-desk: history scan output is not JSON", data)
+				ingest(decodeScanLines(res.stdout))
 			end
 		else
 			tern.log.warn("omp-desk: history scan failed", res.status, res.stderr)
@@ -347,27 +449,52 @@ end
 -- ---------------------------------------------------------------------------
 -- Threads
 
+-- A new empty folder under DEFAULT_ROOT for one thread, named by its creation time.
+local function scratchDir(root: string): string?
+	local base = join(root, tostring(os.date("%Y%m%d-%H%M%S")))
+	local dir, n = base, 1
+	while exists(dir) do
+		n += 1
+		dir = base .. "-" .. tostring(n)
+	end
+	local ok, err = pcall(tern.fs.mkdir, dir)
+	if not ok then
+		tern.log.warn("omp-desk: cannot create thread folder", dir, err)
+		return nil
+	end
+	return dir
+end
+
+local resumed: { [string]: number } = {}
+
 local function openThread(cx, dir: string, file: string?)
+	if file == nil and DEFAULT_ROOT and norm(dir) == norm(DEFAULT_ROOT) then
+		local scratch = scratchDir(DEFAULT_ROOT)
+		if scratch == nil then
+			cx:toast("error", "无法创建对话目录", DEFAULT_ROOT)
+			return
+		end
+		dir = scratch
+	end
 	local launch: { [string]: any } = { cwd = dir }
 	if file then
 		launch.command = agentCommand(cx) .. " --resume " .. shellQuote(file)
 	elseif newBlocksAgent(cx) then
 		launch.command = agentCommand(cx)
 	end
-	cx.layout:new_tab(launch)
+	local pane = cx.layout:new_tab(launch)
+	if file then
+		resumed[norm(file)] = pane
+	end
 end
 
 local function resume(cx, sid: number, rec: Rec)
-	local m = model(cx)
-	local key = titleKey(rec.title)
-	if key ~= "" then
-		for _, t in threadTabs(m, sid) do
-			if titleKey(t.title) == key then
-				cx.layout:focus(t.pane)
-				return
-			end
-		end
+	local pane = resumed[norm(rec.file)]
+	if pane and cx.session:tab_of(pane) then
+		cx.layout:focus(pane)
+		return
 	end
+	local m = model(cx)
 	local dir = if exists(rec.cwd) then rec.cwd else (rootOf(m, sid) or rec.cwd)
 	openThread(cx, dir, rec.file)
 end
@@ -430,7 +557,7 @@ local function homeView(m: Model, sid: number): any
 		path.p.actions = {
 			click = "reveal-root",
 			menu = {
-				{ id = "reveal-root", label = "在资源管理器中打开", icon = "folder-open" },
+				{ id = "reveal-root", label = "在" .. FILE_MANAGER .. "中打开", icon = "folder-open" },
 				{ id = "copy-root", label = "复制路径", icon = "copy" },
 			},
 		}
@@ -515,7 +642,7 @@ local function homeView(m: Model, sid: number): any
 										{ id = "resume=" .. tk, label = "继续这个对话", icon = "play" },
 										hideItem,
 										"-",
-										{ id = "reveal=" .. tk, label = "在资源管理器中显示会话文件", icon = "folder-open" },
+										{ id = "reveal=" .. tk, label = "在" .. FILE_MANAGER .. "中显示会话文件", icon = "folder-open" },
 										{ id = "copypath=" .. tk, label = "复制会话文件路径", icon = "copy" },
 									},
 								}
@@ -584,11 +711,7 @@ end
 
 -- Gives every session of this window that has none its home canvas, as its first tab.
 local creating = false
-local function ensureHomes(cx)
-	if creating then
-		return
-	end
-	creating = true
+local function createHomes(cx)
 	local m = model(cx)
 	local cur = cx.sessions:current()
 	for _, pane in m.extraHomes do
@@ -627,7 +750,18 @@ local function ensureHomes(cx)
 			end
 		end
 	end
+end
+
+local function ensureHomes(cx)
+	if creating then
+		return
+	end
+	creating = true
+	local ok, err = pcall(createHomes, cx)
 	creating = false
+	if not ok then
+		error(err, 0)
+	end
 end
 
 -- ---------------------------------------------------------------------------
@@ -654,12 +788,34 @@ local function createProject(cx, dir: string)
 end
 
 local function pickFolder(cx)
-	local argv = {
+	if not IS_WIN and not IS_MAC then
+		cx:prompt({ placeholder = "输入完整的项目文件夹路径", icon = "folder-open", action = "添加" })
+			:next(function(text, _err, cx2)
+				if text == nil or cx2 == nil then
+					return
+				end
+				local dir = trim(text)
+				if USER_HOME ~= "" then
+					if dir == "~" then
+						dir = USER_HOME
+					elseif string.sub(dir, 1, 2) == "~/" then
+						dir = join(USER_HOME, string.sub(dir, 3))
+					end
+				end
+				createProject(cx2, dir)
+			end)
+		return
+	end
+
+	local argv = if IS_WIN then {
 		"powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-STA", "-ExecutionPolicy", "Bypass",
-		"-File", tern.plugin.dir .. "\\pickfolder.ps1", "-Title", PICK_TITLE,
-	}
+		"-File", join(tern.plugin.dir, "pickfolder.ps1"), "-Title", PICK_TITLE,
+	} else { "osascript", "-e", 'POSIX path of (choose folder with prompt "' .. PICK_TITLE .. '")' }
 	local ok, err = pcall(tern.process.run, argv, { timeout_ms = 3600000 }, function(res, cx2)
 		if res.status ~= 0 then
+			if IS_MAC and string.find(res.stderr, "-128", 1, true) then
+				return
+			end
 			tern.log.warn("omp-desk: folder picker failed", res.status, res.stderr)
 			if cx2 then
 				cx2:toast("error", "无法打开选文件夹窗口", trim(res.stderr))
@@ -667,6 +823,9 @@ local function pickFolder(cx)
 			return
 		end
 		local dir = trim(res.stdout)
+		if IS_MAC then
+			dir = norm(dir)
+		end
 		if dir ~= "" and cx2 then
 			createProject(cx2, dir)
 		end
@@ -686,12 +845,17 @@ local function addProject(cx)
 		end
 	end
 	local items = {
-		{ label = "选择文件夹…", detail = "打开 Windows 选文件夹窗口", icon = "folder-open", kind = "browse" },
+		{
+			label = "选择文件夹…",
+			detail = if IS_WIN then "打开 Windows 选文件夹窗口" elseif IS_MAC then "打开 macOS 选文件夹窗口" else "输入完整的文件夹路径",
+			icon = "folder-open",
+			kind = "browse",
+		},
 	}
 	local seen: { [string]: boolean } = {}
 	for _, r in history do
 		local n = norm(r.cwd)
-		if not known[n] and not seen[n] and exists(r.cwd) then
+		if not known[n] and not seen[n] and (not DEFAULT_ROOT or not under(r.cwd, DEFAULT_ROOT)) and exists(r.cwd) then
 			seen[n] = true
 			table.insert(items, {
 				label = basename(r.cwd),
@@ -719,6 +883,10 @@ end
 -- ---------------------------------------------------------------------------
 -- Overrides, events and canvas actions
 
+-- The per-session "+" in the side tabs opens a tab without running the new_tab override
+-- (so not in the project root / a scratch folder): hide it.
+tern.css("hide-session-plus", ".tn-vt .nav-head .act { display: none; }")
+
 tern.override("new_tab", function(cx)
 	local cur = cx.sessions:current()
 	local root = rootOf(model(cx), cur.id)
@@ -740,6 +908,10 @@ local function start(cx)
 		return
 	end
 	started = true
+	local adoptOk, adoptErr = pcall(adoptExistingProjects, cx)
+	if not adoptOk then
+		tern.log.warn("omp-desk: cannot adopt existing sessions", adoptErr)
+	end
 	scan()
 	ensureHomes(cx)
 	renderSoon()
@@ -869,7 +1041,7 @@ tern.on("canvas_action", function(ev, cx)
 		end
 	elseif act == "reveal" then
 		if rec then
-			runQuiet({ "explorer.exe", "/select," .. rec.file })
+			reveal(rec.file, true)
 		end
 	elseif act == "copypath" then
 		if rec then
@@ -879,7 +1051,7 @@ tern.on("canvas_action", function(ev, cx)
 	elseif act == "reveal-root" or act == "copy-root" then
 		local root = rootOf(model(cx), sid)
 		if root and act == "reveal-root" then
-			runQuiet({ "explorer.exe", root })
+			reveal(root, false)
 		elseif root then
 			cx:copy(root)
 			cx:toast("success", "已复制项目路径")
@@ -926,8 +1098,11 @@ tern.command({
 		if pane == nil then
 			return
 		end
-		local sel = cx.session:selection(pane)
-		if sel and sel.text ~= "" then
+		local sel = cx.session:selection(pane, { max_chars = 64000 })
+		if sel and sel.chars_clipped then
+			-- selection() returns at most 64000 characters: let Tern's own Copy take a longer one whole.
+			cx:command("copy")
+		elseif sel and sel.text ~= "" then
 			cx:copy(sel.text)
 		else
 			cx:action("text:\3")
