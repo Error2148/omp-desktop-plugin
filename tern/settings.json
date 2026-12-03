@@ -1,10 +1,18 @@
 {
   "theme": "System",
   "copy_on_select": true,
+  "cursor": {
+    "smooth_blink": true
+  },
+  "bell_ripple": true,
   "link_target": "Browser",
   "tabs": "Vertical",
+  "chat_width": "Wide",
   "new_blocks": "Agent",
   "msaa": "8x",
+  "notebook": {
+    "start_on_open": true
+  },
   "agents": {
     "notify_turn_finished": true
   },

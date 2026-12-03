@@ -6,7 +6,8 @@ task.agentModelOverrides.scout openai-codex/gpt-6.2-sol
 task.agentModelOverrides.sonic openai-codex/gpt-6.2-sol
 task.agentModelOverrides.reviewer openai-codex/gpt-6.2-sol
 task.agentModelOverrides.security-reviewer openai-codex/gpt-6.2-sol
+task.agentServiceTierOverrides.task priority
 task.enableEffort true
-task.maxEffort xhigh
+task.maxEffort high
 task.eager preferred
 magicKeywords.chillax false

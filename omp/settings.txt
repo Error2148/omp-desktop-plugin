@@ -1,4 +1,4 @@
-# 每行：键 值。这里只包含界面设置；模型设置需使用 --models。
+# 每行：键 值；`键[] 值` 往列表设置里追加一项，已有的项不动。模型设置在 models.txt，需使用 --models。
 title.icons nf+emoji
 extensionRenderers.transcriptPresenters true
 hideThinkingBlock false
@@ -6,3 +6,7 @@ expandThinkingBlocks false
 proseOnlyThinking true
 statusLine.compactThinkingLevel true
 display.toolActivity detailed
+computer.enabled true
+generate_image.enabled true
+disabledExtensions[] context-file:project:AGENTS.md
+disabledExtensions[] context-file:project:CLAUDE.md

@@ -61,21 +61,29 @@ install_omp_desk() {
 		while read -r key value || [ -n "$key" ]; do
 			case "$key" in
 			''|\#*) continue ;;
-			modelRoles.*) record=modelRoles ;;
-			task.agentModelOverrides.*) record=task.agentModelOverrides ;;
-			*) record= ;;
+			*'[]') record= list=${key%'[]'} ;;
+			modelRoles.*) record=modelRoles list= ;;
+			task.agentModelOverrides.*) record=task.agentModelOverrides list= ;;
+			task.agentServiceTierOverrides.*) record=task.agentServiceTierOverrides list= ;;
+			*) record= list= ;;
 			esac
-			if [ -n "$record" ]; then
+			if [ -n "$record$list" ]; then
 				# Project overrides must not be written into the global config.
 				if ! result=$(omp config list --scope=global --json </dev/null 2>&1); then
 					warn "跳过 $key：${result%%"$nl"*}"
 					continue
 				fi
-				entry=${key#"$record".}
-				value=$(printf '%s\n' "$result" | jq -c --arg record "$record" --arg key "$entry" --arg value "$value" \
-					'(.[$record].value // {}) | .[$key] = $value') || die "无法合并 omp 设置：$key"
+				if [ -n "$record" ]; then
+					entry=${key#"$record".}
+					value=$(printf '%s\n' "$result" | jq -c --arg record "$record" --arg key "$entry" --arg value "$value" \
+						'(.[$record].value // {}) | .[$key] = $value') || die "无法合并 omp 设置：$key"
+				else
+					# `key[] value` adds value to an array setting, keeping the entries already there.
+					value=$(printf '%s\n' "$result" | jq -c --arg list "$list" --arg value "$value" \
+						'(.[$list].value // []) | if any(.[]; . == $value) then . else . + [$value] end') || die "无法合并 omp 设置：$key"
+				fi
 			fi
-			if ! result=$(omp config set "${record:-$key}" "$value" </dev/null 2>&1); then
+			if ! result=$(omp config set "${record:-${list:-$key}}" "$value" </dev/null 2>&1); then
 				warn "跳过 $key：${result%%"$nl"*}"
 			fi
 		done < "$1" || die "无法读取设置：$1"
