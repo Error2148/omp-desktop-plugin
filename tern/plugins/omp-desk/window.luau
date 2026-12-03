@@ -329,6 +329,7 @@ local lastScan = -1e12
 local scanning = false
 local rescan = false
 local renderAll: (cx: any) -> ()
+local renderSoon: () -> ()
 
 local function sessionsDir(): string?
 	local base = tern.getenv("PI_CODING_AGENT_DIR")
@@ -409,7 +410,7 @@ local function scan()
 		"powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
 		"-File", join(tern.plugin.dir, "scan.ps1"), "-Root", dir,
 	} else { "/bin/sh", join(tern.plugin.dir, "scan.sh"), dir }
-	local ok, err = pcall(tern.process.run, argv, { timeout_ms = 30000 }, function(res, cx)
+	local ok, err = pcall(tern.process.run, argv, { timeout_ms = 30000 }, function(res, _cx)
 		scanning = false
 		lastScan = tern.now()
 		if res.status == 0 then
@@ -426,9 +427,7 @@ local function scan()
 		else
 			tern.log.warn("omp-desk: history scan failed", res.status, res.stderr)
 		end
-		if cx then
-			renderAll(cx)
-		end
+		renderSoon()
 		if rescan then
 			rescan = false
 			scan()
@@ -684,20 +683,54 @@ local function homeView(m: Model, sid: number): any
 	return ui.col(parts)
 end
 
-renderAll = function(cx)
-	local m = model(cx)
-	for pane, sid in m.homeSession do
-		local ok, err = pcall(function()
-			cx.canvas:set(pane, { view = homeView(m, sid) })
-		end)
-		if not ok then
-			tern.log.warn("omp-desk: cannot render home", pane, err)
+-- Homes whose view is out of date. A home lists up to HISTORY_LIMIT threads, and building every home
+-- in one call can run past the window's 50 ms budget (a cold restart did), so a call draws one home,
+-- the current session's first, and each of the others gets a timer callback of its own.
+local stale: { [number]: boolean } = {}
+local staleTimer = nil
+
+local function renderNext(cx, m: Model)
+	for pane in stale do
+		if m.homeSession[pane] == nil then
+			stale[pane] = nil
 		end
+	end
+	local pane = m.homes[cx.sessions:current().id]
+	if pane == nil or not stale[pane] then
+		pane = next(stale)
+	end
+	if pane == nil then
+		return
+	end
+	stale[pane] = nil
+	local ok, err = pcall(function()
+		cx.canvas:set(pane, { view = homeView(m, m.homeSession[pane]) })
+	end)
+	if not ok then
+		-- A pane this window opened that is no canvas (a daemon restart replaced it) is no home either.
+		opened[pane] = nil
+		tern.log.warn("omp-desk: cannot render home", pane, err)
+	end
+	if staleTimer == nil and next(stale) ~= nil then
+		staleTimer = tern.timer(0, function(cx2)
+			staleTimer = nil
+			if cx2 then
+				renderNext(cx2, model(cx2))
+			end
+		end)
 	end
 end
 
+renderAll = function(cx)
+	local m = model(cx)
+	for pane in m.homeSession do
+		stale[pane] = true
+	end
+	renderNext(cx, m)
+end
+
 local renderTimer = nil
-local function renderSoon()
+renderSoon = function()
 	if renderTimer then
 		return
 	end
